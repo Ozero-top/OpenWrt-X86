@@ -1,0 +1,150 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# 通用 x86 设备首次启动时的网卡自动识别
+#
+#   单网卡 : 该网卡作为 LAN，使用 DHCP 自动获取 IP
+#   多网卡 : eth0 作为 WAN(dhcp)，其余物理网卡全部桥接进 br-lan(LAN, 192.168.100.254)
+#
+# 该脚本放在 /etc/uci-defaults 中执行（kmodloader 之后、network 启动之前），
+# 此时网卡驱动模块已加载，所有物理网口都可见。
+# 执行成功后脚本会被删除，用户后续的修改不会被覆盖。
+
+[ -f /etc/config/network ] || exit 1
+
+# 已经自动配置过，不再处理
+[ "$(uci -q get network.lan.x86_auto)" = "1" ] && exit 0
+
+nics=
+for dir in /sys/class/net/*; do
+	dev="${dir##*/}"
+	case "$dev" in
+		lo|br-*|bond*|dummy*|ifb*|gre*|sit*|tap*|tun*|veth*|vlan*|wg*|wlan*|*.*)
+			continue
+			;;
+	esac
+	# 优先判断带 device 链接的真实物理网卡（含 virtio / vmxnet3）
+	if [ -e "$dir/device" ]; then
+		nics="$nics $dev"
+		continue
+	fi
+	# 兜底：个别驱动不导出 device 链接，按命名与链路类型识别
+	case "$dev" in
+		eth*|en*)
+			[ "$(cat "$dir/type" 2>/dev/null)" = "1" ] && nics="$nics $dev"
+			;;
+	esac
+done
+
+nics="$(echo $nics | tr ' ' '\n' | sort)"
+count="$(echo "$nics" | grep -c .)"
+
+if [ "$count" -eq 0 ]; then
+	# 驱动可能还没加载完，保留脚本，下次启动再试
+	logger -t x86-auto-network "no physical NIC detected, will retry on next boot"
+	exit 1
+fi
+
+# 保留首次启动时已经生成的全局参数
+ula_prefix="$(uci -q get network.globals.ula_prefix)"
+dhcp_duid="$(uci -q get network.globals.dhcp_default_duid)"
+
+# 清掉开机自动生成的接口与设备，下面整表重建
+for sec in lan wan wan6; do
+	uci -q delete "network.$sec"
+done
+while uci -q delete 'network.@device[0]'; do :; done
+while uci -q delete 'network.@bridge-vlan[0]'; do :; done
+
+uci -q batch <<EOF
+set network.globals='globals'
+set network.br_lan='device'
+set network.br_lan.name='br-lan'
+set network.br_lan.type='bridge'
+EOF
+
+[ -n "$dhcp_duid" ] && uci -q set network.globals.dhcp_default_duid="$dhcp_duid"
+
+[ -n "$ula_prefix" ] && uci -q set network.globals.ula_prefix="$ula_prefix"
+
+wan_dev=
+
+if [ "$count" -eq 1 ]; then
+	# 单网卡：该网卡作为 LAN，DHCP 自动获取 IP
+	uci -q add_list network.br_lan.ports="$nics"
+	uci -q batch <<EOF
+set network.lan='interface'
+set network.lan.device='br-lan'
+set network.lan.proto='dhcp'
+set network.lan.x86_auto='1'
+EOF
+
+	# 单网卡场景下本机同时作为上游 IPv6 客户端，桥内设备由上游 RA 直接服务
+	if [ -e /proc/sys/net/ipv6 ]; then
+		uci -q batch <<EOF
+set network.wan6='interface'
+set network.wan6.device='br-lan'
+set network.wan6.proto='dhcpv6'
+set network.wan6.reqaddress='try'
+set network.wan6.reqprefix='auto'
+EOF
+	fi
+
+	# LAN 本身是 DHCP 客户端，dnsmasq/odhcpd 不应在该接口上再提供服务
+	if [ -f /etc/config/dhcp ]; then
+		uci -q batch <<EOF
+set dhcp.lan.ignore='1'
+set dhcp.lan.dhcpv4='disabled'
+set dhcp.lan.dhcpv6='disabled'
+set dhcp.lan.ra='disabled'
+EOF
+		uci -q commit dhcp
+	fi
+else
+	# 多网卡：eth0 作为 WAN，其余网卡桥接为 LAN
+	wan_dev="$(echo "$nics" | grep -x 'eth0')"
+	[ -n "$wan_dev" ] || wan_dev="$(echo "$nics" | head -n1)"
+
+	for dev in $nics; do
+		[ "$dev" = "$wan_dev" ] || uci -q add_list network.br_lan.ports="$dev"
+	done
+
+	uci -q batch <<EOF
+set network.lan='interface'
+set network.lan.device='br-lan'
+set network.lan.proto='static'
+set network.lan.ipaddr='192.168.100.254/24'
+set network.lan.x86_auto='1'
+set network.wan='interface'
+set network.wan.device='$wan_dev'
+set network.wan.proto='dhcp'
+EOF
+
+	if [ -e /proc/sys/net/ipv6 ]; then
+		uci -q batch <<EOF
+set network.lan.ip6assign='60'
+set network.wan6='interface'
+set network.wan6.device='$wan_dev'
+set network.wan6.proto='dhcpv6'
+set network.wan6.reqaddress='try'
+set network.wan6.reqprefix='auto'
+EOF
+
+		# 显式启用 LAN 侧 IPv6 路由通告与 DHCPv6，确保下游设备获得 IPv6
+		if [ -f /etc/config/dhcp ]; then
+			uci -q batch <<EOF
+set dhcp.lan.dhcpv6='server'
+set dhcp.lan.ra='server'
+set dhcp.lan.ra_slaac='1'
+set dhcp.lan.ra_management='1'
+set dhcp.lan.ndp='hybrid'
+EOF
+			uci -q commit dhcp
+		fi
+	fi
+fi
+
+uci -q commit network
+
+logger -t x86-auto-network "detected $count physical NIC(s): $(echo $nics) (wan=${wan_dev:-none})"
+exit 0
