@@ -21,6 +21,12 @@ ZeroWrt 是基于 OpenWrt 25.12.6 主线（上游 `64900e7`）构建的 x86-64 �
 
 - DiskMan 0.2.13
 - FileTransfer 1-r2
+- FUSE3（libfuse3 / fuse3-utils），支持挂载用户态文件系统
+
+**系统工具**
+
+- OpenSSL 命令行工具（openssl-util），便于证书与密钥处理
+- WireGuard 内核模块（kmod-wireguard）
 
 **Docker（仅 Docker 版）**
 
@@ -33,6 +39,7 @@ ZeroWrt 是基于 OpenWrt 25.12.6 主线（上游 `64900e7`）构建的 x86-64 �
 - 多网卡：第一张物理网卡作为 WAN（DHCP），其余网卡桥接为 LAN，管理地址 `http://192.168.100.254`
 - 单网卡：该网卡作为 LAN，通过 DHCP 从上游获取地址，并同时作为 IPv6 客户端
 - root 默认无密码，建议首次登录后立即设置
+- SSH（Dropbear）默认仅监听 LAN 接口，避免管理端口暴露到 WAN
 - 首次启动执行 `/etc/uci-defaults/91-x86-auto-network` 识别网卡并生成配置，执行成功后不再覆盖用户修改
 
 ## 版本

@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# 首次启动把 sda2 扩展到磁盘末尾。
+#
+# 背景：出厂镜像 sda2 固定 4GiB，磁盘剩余空间未分配。
+# 必须在 overlay 挂载之前执行（preinit 阶段），这样 fstools 首次
+# 格式化 overlay 时会按扩展后的分区大小创建 f2fs，从而用满整块磁盘。
+#
+# 说明：
+#   - squashfs 镜像：只扩分区；f2fs overlay 由 fstools 首次格式化时
+#     按新分区大小创建（f2fs 内核 ioctl 只支持缩小，不能在线扩容）。
+#   - ext4 镜像：sda2 即根分区，扩分区后用 resize2fs 在线扩容。
+#   - 扩展后无未分配空间，本脚本自然只生效一次。
+
+do_expand_rootfs() {
+	local disk=/dev/sda part=/dev/sda2
+	local total start size fstype
+
+	[ -b "$disk" ] || return 0
+	[ -b "$part" ] || return 0
+
+	total="$(cat /sys/block/sda/size 2>/dev/null)"
+	start="$(cat /sys/class/block/sda2/start 2>/dev/null)"
+	size="$(cat /sys/class/block/sda2/size 2>/dev/null)"
+	[ -n "$total" ] && [ -n "$start" ] && [ -n "$size" ] || return 0
+
+	# 未分配空间不足 1GiB 则跳过
+	[ $((total - start - size)) -gt 2097152 ] || return 0
+
+	logger -t zerowrt-expand "unallocated $(( (total - start - size) / 2048 ))MiB, expanding $part"
+
+	if ! parted -s "$disk" resizepart 2 100% >/dev/null 2>&1; then
+		echo Yes | parted ---pretend-input-tty "$disk" resizepart 2 100% >/dev/null 2>&1
+	fi
+
+	partx -u "$disk" >/dev/null 2>&1
+	command -v blockdev >/dev/null 2>&1 && blockdev --rereadpt "$disk" >/dev/null 2>&1
+
+	fstype="$(blkid -o value -s TYPE "$part" 2>/dev/null)"
+	case "$fstype" in
+	ext2|ext3|ext4)
+		if command -v resize2fs >/dev/null 2>&1; then
+			logger -t zerowrt-expand "resizing $fstype on $part"
+			resize2fs "$part" >/dev/null 2>&1 || \
+				logger -t zerowrt-expand "resize2fs failed"
+		fi
+		;;
+	esac
+
+	logger -t zerowrt-expand "done"
+}
+
+boot_hook_add preinit_main do_expand_rootfs

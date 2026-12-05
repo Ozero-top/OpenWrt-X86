@@ -1,0 +1,19 @@
+#!/bin/sh
+# 多核 RPS：把物理网卡的收包分散到所有 CPU
+
+[ "$ACTION" = "add" ] || exit 0
+
+case "$DEVICENAME" in
+	eth*|en*) ;;
+	*) exit 0 ;;
+esac
+
+cpus="$(grep -c '^processor' /proc/cpuinfo 2>/dev/null)"
+[ -n "$cpus" ] && [ "$cpus" -gt 1 ] || exit 0
+
+mask="$(printf '%x' $(( (1 << cpus) - 1 )))"
+for f in /sys/class/net/"$DEVICENAME"/queues/rx-*/rps_cpus; do
+	[ -w "$f" ] && echo "$mask" > "$f" 2>/dev/null
+done
+
+exit 0
